@@ -306,6 +306,15 @@ class TensorDesc:
         return elems * self._elem
 
 
+def tensor_snapshot(tensor: TensorDesc) -> TensorDesc:
+    """Return a fresh descriptor for the same open registry tensor.
+
+    Both descriptors share one lifetime. Closing either closes the tensor.
+    """
+    tensor.check_open()
+    return TensorDesc(tensor._slot)
+
+
 def _read_float(addr: int, dtype: str) -> float:
     if dtype == "f32":
         return mem.read_f32(addr)

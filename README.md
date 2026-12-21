@@ -8,6 +8,9 @@ No type in this package or its imports defines a finalizer.
 
 Status: local preview, not released. Import name: `tensor`.
 
+Point DaoMai to the checkout with `daomai run --path <checkout> main.tg`
+from a consumer project. The tensor package has no external dependencies.
+
 ## Example
 
 ```tigr
@@ -30,6 +33,19 @@ def main() -> None:
 main()
 ```
 
+## Local checks
+
+Run `daomai run --strict --no-cache --path . tests/test_tensor.tg` from the
+module checkout. On Windows, `powershell -NoProfile -File tests/run_tests.ps1`
+also builds and runs the native and allocation checks and builds Android
+ARM64 and ARMv7 test binaries. If DaoMai needs an explicit runtime location,
+pass `-RuntimeRoot <compiler>` to the script or add `--path <compiler>` to
+individual commands, where `<compiler>` contains the matching `rt/` directory.
+
+For Linux x64, build with
+`daomai build tests/test_tensor.tg --path . --strict --no-cache --target linux-x64 -o work/test-tensor-linux`
+and run `work/test-tensor-linux` on that host.
+
 ## Rules
 
 - dtypes: `f32`, `f64` (ACTIVE); `i32`, `i64`, `u8` (ACTIVE-UNVERIFIED in contract 1.0.0);
@@ -39,6 +55,9 @@ main()
 - Descriptors are snapshots; live state is held in a module registry. Every operation
   checks it, so a closed tensor or buffer raises `RESOURCE_CLOSED` and freed memory is
   never touched.
+- `tensor_snapshot(tensor)` returns a fresh descriptor for the same open tensor.
+  Both descriptors share one lifetime. Closing either invalidates both. Use `view`
+  to create a separate registry entry or `clone` to copy tensor contents.
 - Kernels are scalar loops in row-major index order. Reductions accumulate in f64.
 
 Module map: [tensor/MODULE_MAP.md](tensor/MODULE_MAP.md). Licence: [MIT](tensor/LICENSE-MIT)

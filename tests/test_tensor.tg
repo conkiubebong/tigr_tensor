@@ -4,6 +4,7 @@ import sys
 from tensor import TensorError, TensorDesc, BufferDesc, Arena
 from tensor import check_dtype, dtype_status, validate_tensor_desc, tensor_span_bytes, row_major_strides
 from tensor import tensor_empty, tensor_on_buffer, buffer_alloc, view, slice_view, transpose_view
+from tensor import tensor_snapshot, live_tensor_count
 from tensor import get_f, set_f, get_i, set_i, add, mul, sum_f, dot, fill_f, copy_tensor, clone
 from tensor import from_list_f, to_list_f, from_list_i, to_list_i
 from tensor._buffer import zero_bytes
@@ -175,6 +176,30 @@ def test_descriptor_fields() -> None:
     t.close()
     b.refresh()
     check("buffer closed with owner", b.state == "CLOSED")
+
+
+def test_tensor_snapshot() -> None:
+    owner: TensorDesc = tensor_empty("f32", [2], "job.snapshot")
+    live: int = live_tensor_count()
+    handles: list[TensorDesc] = []
+    handles.append(owner)
+    other: TensorDesc = tensor_snapshot(handles[0])
+    check("snapshot identity", other.tensor_id == handles[0].tensor_id)
+    check("snapshot creates no tensor", live_tensor_count() == live)
+    set_f(other, [1], 7.0)
+    check("snapshot shares values", get_f(handles[0], [1]) == 7.0)
+    other.close()
+    check("snapshot shares close", handles[0].state() == "CLOSED")
+
+    replacement: TensorDesc = tensor_empty("f32", [2], "job.snapshot")
+    try:
+        stale: TensorDesc = tensor_snapshot(handles[0])
+        no_error("snapshot rejects reused registry slot")
+    except TensorError as e:
+        check_err("snapshot rejects reused registry slot", e, "RESOURCE_CLOSED", "tensor.closed")
+    handles[0].close()
+    check("stale close leaves replacement open", replacement.state() == "OPEN")
+    replacement.close()
 
 
 def test_float_kernels() -> None:
@@ -477,6 +502,7 @@ def main() -> None:
     test_dtype()
     test_validation()
     test_descriptor_fields()
+    test_tensor_snapshot()
     test_float_kernels()
     test_views()
     test_rw_overlap_and_copy()
