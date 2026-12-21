@@ -1,12 +1,21 @@
 # tigr_tensor
 
+## Package install
+
+```sh
+daomai install tigr_tensor-0.1.0
+```
+
+Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
+DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+
 Typed host tensors for the TANN contract v1 (`TigrAI/contracts/v1/tensor-backend.md`):
 `BufferDesc` and `TensorDesc` with the contract field names, the closed dtype registry,
 checked shapes, strides, spans and overflow, read-only and read-write views, explicit
 `close()` lifecycle with scoped arenas, and deterministic scalar CPU reference kernels.
 No type in this package or its imports defines a finalizer.
 
-Status: local preview, not released. Import name: `tensor`.
+Import name: `tensor`.
 
 Point DaoMai to the checkout with `daomai run --path <checkout> main.tg`
 from a consumer project. The tensor package has no external dependencies.
