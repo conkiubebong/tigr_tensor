@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Typed host tensors for TANN contract v1 (tensor-backend.md): BufferDesc, TensorDesc,
+dtype registry, checked views, explicit close and scalar CPU reference kernels."""
+from ._errors import TensorError, error_category
+from ._dtype import check_dtype, dtype_bytes, dtype_is_float, dtype_status
+from ._buffer import BufferDesc, buffer_alloc, checked_add, checked_mul, live_buffer_count
+from ._tensor import MAX_RANK, TensorDesc, get_f, get_i, row_major_strides, set_f, set_i
+from ._tensor import slice_view, tensor_empty, tensor_on_buffer, tensor_span_bytes, transpose_view
+from ._tensor import live_tensor_count, validate_tensor_desc, view
+from ._kernels import add, clone, copy_tensor, dot, fill_f, from_list_f, from_list_i, mul, sum_f
+from ._kernels import to_list_f, to_list_i
+from ._arena import Arena

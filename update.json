@@ -1,0 +1,14 @@
+{
+  "name": "tigr_tensor",
+  "description": "Typed host tensors for TANN contract v1: BufferDesc, TensorDesc, dtype registry, checked views, explicit close and scalar CPU kernels.",
+  "summary": "Contract-v1 typed tensors over mem buffers with checked shapes and strides, views, arenas and deterministic scalar f32/f64 kernels.",
+  "domain": "math-data",
+  "use_when": "Hold model tensors in raw host buffers with explicit lifetimes; for numpy-style list-backed float64 math use tigr_darray.",
+  "keywords": ["tensor", "buffer", "dtype", "strides", "view", "arena", "f32", "f64"],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "tensor"
+  ],
+  "verified_targets": []
+}

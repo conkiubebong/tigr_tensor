@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Scoped arenas (tensor-backend.md section 4.4): close children in reverse creation order."""
+
+from ._errors import TensorError
+from ._buffer import BufferDesc, check_id, _b_new, _b_close, _b_owner_of, _b_live_of
+from ._tensor import TensorDesc, tensor_empty, view, close_tensor_slot, tensor_slot_views
+
+
+class Arena:
+    """Registry of the buffers and tensors a job or model created.
+
+    The arena records (slot, id) pairs, not objects, so callers keep their
+    descriptors. close() closes every child in reverse creation order, so
+    views close before their parents. Children closed earlier are skipped
+    (close is idempotent). There is no finalizer: call close()."""
+
+    arena_id: str
+    state: str
+    _kinds: list[int]
+    _slots: list[int]
+    _ids: list[str]
+
+    def __init__(self, arena_id: str) -> None:
+        check_id(arena_id, "arena_id")
+        self.arena_id = arena_id
+        self.state = "OPEN"
+        self._kinds = []
+        self._slots = []
+        self._ids = []
+
+    def _check_open(self) -> None:
+        if self.state != "OPEN":
+            raise TensorError("RESOURCE_CLOSED", "arena.closed", "arena is closed")
+
+    def adopt_buffer(self, buffer: BufferDesc) -> None:
+        """Register a buffer owned by this arena (its owner_id must equal arena_id)."""
+        self._check_open()
+        if _b_owner_of(buffer._slot, buffer.buffer_id) != self.arena_id:
+            raise TensorError("PERMISSION", "buffer.not_owner", "arena does not own the buffer")
+        self._kinds.append(0)
+        self._slots.append(buffer._slot)
+        self._ids.append(buffer.buffer_id)
+
+    def adopt_tensor(self, t: TensorDesc) -> None:
+        """Register a tensor so that close() releases it."""
+        self._check_open()
+        t.check_open()
+        self._kinds.append(1)
+        self._slots.append(t._slot)
+        self._ids.append(t.tensor_id)
+
+    def buffer(self, byte_len: int, sensitivity: str = "public") -> BufferDesc:
+        """Allocate a buffer owned by this arena."""
+        self._check_open()
+        b: BufferDesc = BufferDesc(_b_new(byte_len, self.arena_id, sensitivity, 64, 4294967296))
+        self.adopt_buffer(b)
+        return b
+
+    def tensor(self, dtype: str, shape: list[int], sensitivity: str = "public") -> TensorDesc:
+        """Allocate a zero-filled owner tensor (and its buffer) owned by this arena."""
+        self._check_open()
+        t: TensorDesc = tensor_empty(dtype, shape, self.arena_id, sensitivity)
+        self.adopt_tensor(t)
+        return t
+
+    def view(self, parent: TensorDesc, shape: list[int], strides: list[int], byte_offset: int,
+             writable: bool = False) -> TensorDesc:
+        """Create a view registered with this arena."""
+        self._check_open()
+        t: TensorDesc = view(parent, shape, strides, byte_offset, writable)
+        self.adopt_tensor(t)
+        return t
+
+    def children(self) -> int:
+        """Return how many children were registered."""
+        return len(self._kinds)
+
+    def close(self) -> None:
+        """Close all children in reverse creation order. Idempotent.
+
+        A buffer whose ownership was transferred away is skipped. If a child
+        refuses to close (for example a view created outside the arena is
+        still open), the arena stays OPEN and the error propagates; children
+        already closed stay closed and a later close() resumes."""
+        if self.state == "CLOSED":
+            return
+        self.state = "CLOSING"
+        i: int = len(self._kinds) - 1
+        # No try/except re-raise here: DaoMai 0.2.36 ARM64/ARMv7 builds reject
+        # `except ... as e: raise e` ("value is undefined"), so refusals are
+        # detected before each close instead.
+        while i >= 0:
+            if self._kinds[i] == 1:
+                if tensor_slot_views(self._slots[i], self._ids[i]) > 0:
+                    self.state = "OPEN"
+                    raise TensorError("RESOURCE_BUSY", "tensor.live_views", "tensor has open views")
+                close_tensor_slot(self._slots[i], self._ids[i])
+            elif _b_owner_of(self._slots[i], self._ids[i]) == self.arena_id:
+                if _b_live_of(self._slots[i], self._ids[i]) > 0:
+                    self.state = "OPEN"
+                    raise TensorError("RESOURCE_BUSY", "buffer.live_views", "buffer has open tensors")
+                _b_close(self._slots[i], self._ids[i])
+            i -= 1
+        self.state = "CLOSED"

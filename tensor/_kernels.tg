@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Deterministic scalar CPU kernels (scalar-loop only, tensor-backend.md section 3).
+
+Every loop visits elements in logical row-major index order. Reductions
+accumulate in f64 (accum_dtype f64) in that fixed order. For f32 tensors,
+add and mul compute in f64 and round once to binary32 on write, which gives
+the correctly rounded binary32 result."""
+
+import mem
+from ._errors import TensorError
+from ._dtype import dtype_is_float
+from ._buffer import BufferDesc, checked_mul
+from ._tensor import TensorDesc, tensor_empty, _read_float, _write_float, _read_int, _write_int
+
+
+def _same_shape(a: TensorDesc, b: TensorDesc) -> None:
+    if len(a.shape) != len(b.shape):
+        raise TensorError("INVALID_INPUT", "shape.mismatch", "tensor shapes differ")
+    for i in range(len(a.shape)):
+        if a.shape[i] != b.shape[i]:
+            raise TensorError("INVALID_INPUT", "shape.mismatch", "tensor shapes differ")
+
+
+def _same_dtype(a: TensorDesc, b: TensorDesc) -> None:
+    if a.dtype != b.dtype:
+        raise TensorError("INVALID_INPUT", "dtype.mismatch", "tensor dtypes differ")
+
+
+def _float_dtype(t: TensorDesc) -> None:
+    if not dtype_is_float(t.dtype):
+        raise TensorError("UNSUPPORTED", "op.dtype", "kernel needs an f32 or f64 tensor")
+
+
+def _start(t: TensorDesc) -> int:
+    return t.base()
+
+
+def _overlaps(a: TensorDesc, b: TensorDesc) -> bool:
+    if a.buffer_id != b.buffer_id:
+        return False
+    return a.byte_offset < b.byte_offset + b._span and b.byte_offset < a.byte_offset + a._span
+
+
+def _same_layout(a: TensorDesc, b: TensorDesc) -> bool:
+    if a.byte_offset != b.byte_offset:
+        return False
+    for i in range(len(a.strides)):
+        if a.strides[i] != b.strides[i]:
+            return False
+    return True
+
+
+def _check_out_alias(out: TensorDesc, src: TensorDesc) -> None:
+    # Elementwise writes are safe only when out is disjoint from an input or
+    # addresses exactly the same elements in the same order.
+    if _overlaps(out, src) and not _same_layout(out, src):
+        raise TensorError("INVALID_INPUT", "tensor.alias_overlap", "output partially overlaps an input")
+
+
+def _advance(idx: list[int], shape: list[int], strides: list[int], elem: int, addr: int) -> int:
+    axis: int = len(shape) - 1
+    while axis >= 0:
+        idx[axis] = idx[axis] + 1
+        addr += strides[axis] * elem
+        if idx[axis] < shape[axis]:
+            return addr
+        addr -= shape[axis] * strides[axis] * elem
+        idx[axis] = 0
+        axis -= 1
+    return addr
+
+
+def _zeros(n: int) -> list[int]:
+    out: list[int] = []
+    # append, not resize: list.resize leaks under DaoMai 0.2.36 (see F01 report).
+    for i in range(n):
+        out.append(0)
+    return out
+
+
+def _binary(a: TensorDesc, b: TensorDesc, out: TensorDesc, op: int) -> None:
+    a.check_open()
+    b.check_open()
+    out.check_write()
+    _float_dtype(a)
+    _same_dtype(a, b)
+    _same_dtype(a, out)
+    _same_shape(a, b)
+    _same_shape(a, out)
+    _check_out_alias(out, a)
+    _check_out_alias(out, b)
+    dtype: str = a.dtype
+    elem: int = a._elem
+    rank: int = len(a.shape)
+    ia: list[int] = _zeros(rank)
+    ib: list[int] = _zeros(rank)
+    io: list[int] = _zeros(rank)
+    pa: int = _start(a)
+    pb: int = _start(b)
+    po: int = _start(out)
+    n: int = a._elements
+    k: int = 0
+    while k < n:
+        x: float = _read_float(pa, dtype)
+        y: float = _read_float(pb, dtype)
+        if op == 0:
+            _write_float(po, dtype, x + y)
+        else:
+            _write_float(po, dtype, x * y)
+        k += 1
+        if k < n:
+            pa = _advance(ia, a.shape, a.strides, elem, pa)
+            pb = _advance(ib, b.shape, b.strides, elem, pb)
+            po = _advance(io, out.shape, out.strides, elem, po)
+
+
+def add(a: TensorDesc, b: TensorDesc, out: TensorDesc) -> None:
+    """out = a + b elementwise. Same dtype (f32/f64) and shape; out may be exactly a or b."""
+    _binary(a, b, out, 0)
+
+
+def mul(a: TensorDesc, b: TensorDesc, out: TensorDesc) -> None:
+    """out = a * b elementwise. Same dtype (f32/f64) and shape; out may be exactly a or b."""
+    _binary(a, b, out, 1)
+
+
+def sum_f(t: TensorDesc) -> float:
+    """Sum of all elements, accumulated in f64 in row-major index order."""
+    t.check_open()
+    _float_dtype(t)
+    idx: list[int] = _zeros(len(t.shape))
+    p: int = _start(t)
+    total: float = 0.0
+    n: int = t._elements
+    k: int = 0
+    while k < n:
+        total = total + _read_float(p, t.dtype)
+        k += 1
+        if k < n:
+            p = _advance(idx, t.shape, t.strides, t._elem, p)
+    return total
+
+
+def dot(a: TensorDesc, b: TensorDesc) -> float:
+    """Sum of a[i]*b[i] over equal shapes, accumulated in f64 in row-major index order."""
+    a.check_open()
+    b.check_open()
+    _float_dtype(a)
+    _same_dtype(a, b)
+    _same_shape(a, b)
+    ia: list[int] = _zeros(len(a.shape))
+    ib: list[int] = _zeros(len(b.shape))
+    pa: int = _start(a)
+    pb: int = _start(b)
+    total: float = 0.0
+    n: int = a._elements
+    k: int = 0
+    while k < n:
+        total = total + _read_float(pa, a.dtype) * _read_float(pb, b.dtype)
+        k += 1
+        if k < n:
+            pa = _advance(ia, a.shape, a.strides, a._elem, pa)
+            pb = _advance(ib, b.shape, b.strides, b._elem, pb)
+    return total
+
+
+def fill_f(t: TensorDesc, value: float) -> None:
+    """Set every element of an f32/f64 tensor."""
+    t.check_write()
+    _float_dtype(t)
+    idx: list[int] = _zeros(len(t.shape))
+    p: int = _start(t)
+    n: int = t._elements
+    k: int = 0
+    while k < n:
+        _write_float(p, t.dtype, value)
+        k += 1
+        if k < n:
+            p = _advance(idx, t.shape, t.strides, t._elem, p)
+
+
+def from_list_f(t: TensorDesc, values: list[float]) -> None:
+    """Write values in row-major index order into an f32/f64 tensor."""
+    t.check_write()
+    _float_dtype(t)
+    if len(values) != t._elements:
+        raise TensorError("INVALID_INPUT", "shape.mismatch", "value count differs from element count")
+    idx: list[int] = _zeros(len(t.shape))
+    p: int = _start(t)
+    n: int = t._elements
+    for k in range(n):
+        _write_float(p, t.dtype, values[k])
+        if k + 1 < n:
+            p = _advance(idx, t.shape, t.strides, t._elem, p)
+
+
+def to_list_f(t: TensorDesc) -> list[float]:
+    """Read an f32/f64 tensor in row-major index order."""
+    t.check_open()
+    _float_dtype(t)
+    out: list[float] = []
+    idx: list[int] = _zeros(len(t.shape))
+    p: int = _start(t)
+    n: int = t._elements
+    for k in range(n):
+        out.append(_read_float(p, t.dtype))
+        if k + 1 < n:
+            p = _advance(idx, t.shape, t.strides, t._elem, p)
+    return out
+
+
+def from_list_i(t: TensorDesc, values: list[int]) -> None:
+    """Write values in row-major index order into an i32/i64/u8 tensor (range-checked)."""
+    t.check_write()
+    if dtype_is_float(t.dtype):
+        raise TensorError("UNSUPPORTED", "op.dtype", "needs an i32, i64 or u8 tensor")
+    if len(values) != t._elements:
+        raise TensorError("INVALID_INPUT", "shape.mismatch", "value count differs from element count")
+    idx: list[int] = _zeros(len(t.shape))
+    p: int = _start(t)
+    n: int = t._elements
+    for k in range(n):
+        _write_int(p, t.dtype, values[k])
+        if k + 1 < n:
+            p = _advance(idx, t.shape, t.strides, t._elem, p)
+
+
+def to_list_i(t: TensorDesc) -> list[int]:
+    """Read an i32/i64/u8 tensor in row-major index order."""
+    t.check_open()
+    if dtype_is_float(t.dtype):
+        raise TensorError("UNSUPPORTED", "op.dtype", "needs an i32, i64 or u8 tensor")
+    out: list[int] = []
+    idx: list[int] = _zeros(len(t.shape))
+    p: int = _start(t)
+    n: int = t._elements
+    for k in range(n):
+        out.append(_read_int(p, t.dtype))
+        if k + 1 < n:
+            p = _advance(idx, t.shape, t.strides, t._elem, p)
+    return out
+
+
+def _contiguous(t: TensorDesc) -> bool:
+    return t.layout == "row_major"
+
+
+def copy_tensor(src: TensorDesc, dst: TensorDesc) -> None:
+    """Copy src into dst (same dtype and shape, any strides, any dtype).
+
+    The copy is byte-exact (mem.copy per element, or one mem.copy when both
+    are row_major). If src and dst overlap in the same buffer, the elements are
+    staged through a temporary block first, so the result equals copying
+    from a snapshot of src."""
+    src.check_open()
+    dst.check_write()
+    _same_dtype(src, dst)
+    _same_shape(src, dst)
+    elem: int = src._elem
+    n: int = src._elements
+    nbytes: int = checked_mul(n, elem, "tensor.byte_len")
+    if _overlaps(src, dst):
+        if _same_layout(src, dst):
+            return
+        tmp: int = mem.alloc(nbytes)
+        if tmp == 0:
+            raise TensorError("NO_CAPACITY", "mem.alloc", "host allocation failed")
+        _gather(src, tmp)
+        _scatter(tmp, dst)
+        mem.free(tmp)
+        return
+    if _contiguous(src) and _contiguous(dst):
+        mem.copy(_start(dst), _start(src), nbytes)
+        return
+    ia: list[int] = _zeros(len(src.shape))
+    ib: list[int] = _zeros(len(dst.shape))
+    ps: int = _start(src)
+    pd: int = _start(dst)
+    k: int = 0
+    while k < n:
+        mem.copy(pd, ps, elem)
+        k += 1
+        if k < n:
+            ps = _advance(ia, src.shape, src.strides, elem, ps)
+            pd = _advance(ib, dst.shape, dst.strides, elem, pd)
+
+
+def _gather(src: TensorDesc, tmp: int) -> None:
+    idx: list[int] = _zeros(len(src.shape))
+    p: int = _start(src)
+    n: int = src._elements
+    for k in range(n):
+        mem.copy(tmp + k * src._elem, p, src._elem)
+        if k + 1 < n:
+            p = _advance(idx, src.shape, src.strides, src._elem, p)
+
+
+def _scatter(tmp: int, dst: TensorDesc) -> None:
+    idx: list[int] = _zeros(len(dst.shape))
+    p: int = _start(dst)
+    n: int = dst._elements
+    for k in range(n):
+        mem.copy(p, tmp + k * dst._elem, dst._elem)
+        if k + 1 < n:
+            p = _advance(idx, dst.shape, dst.strides, dst._elem, p)
+
+
+def clone(src: TensorDesc, owner_id: str) -> TensorDesc:
+    """Return a new row-major owner tensor with a byte-exact copy of src."""
+    src.check_open()
+    sb: BufferDesc = src.buffer()
+    out: TensorDesc = tensor_empty(src.dtype, src.shape, owner_id, sb.sensitivity)
+    # out is a fresh buffer with src's dtype and shape, so copy_tensor cannot fail here.
+    copy_tensor(src, out)
+    return out

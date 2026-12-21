@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""DType registry of contract v1 (tensor-backend.md section 1). Closed enum."""
+
+from ._errors import TensorError
+
+DTYPE_ACTIVE: str = "ACTIVE"
+DTYPE_ACTIVE_UNVERIFIED: str = "ACTIVE-UNVERIFIED"
+DTYPE_RESERVED: str = "RESERVED"
+DTYPE_UNKNOWN: str = "UNKNOWN"
+
+
+def dtype_status(dtype: str) -> str:
+    """Return ACTIVE, ACTIVE-UNVERIFIED, RESERVED or UNKNOWN for a dtype name."""
+    if dtype == "f32" or dtype == "f64":
+        return DTYPE_ACTIVE
+    if dtype == "i32" or dtype == "i64" or dtype == "u8":
+        return DTYPE_ACTIVE_UNVERIFIED
+    if dtype == "f16" or dtype == "bf16" or dtype == "q8_0" or dtype == "q4_0" or dtype == "q4_k":
+        return DTYPE_RESERVED
+    return DTYPE_UNKNOWN
+
+
+def dtype_bytes(dtype: str) -> int:
+    """Return the element size in bytes of a fixed-size dtype, or 0 for block or unknown dtypes."""
+    if dtype == "f64" or dtype == "i64":
+        return 8
+    if dtype == "f32" or dtype == "i32":
+        return 4
+    if dtype == "f16" or dtype == "bf16":
+        return 2
+    if dtype == "u8":
+        return 1
+    return 0
+
+
+def dtype_is_float(dtype: str) -> bool:
+    """Return True for the ACTIVE floating dtypes f32 and f64."""
+    return dtype == "f32" or dtype == "f64"
+
+
+def check_dtype(dtype: str) -> int:
+    """Accept an ACTIVE or ACTIVE-UNVERIFIED dtype and return its element size.
+
+    RESERVED dtypes raise UNSUPPORTED/dtype.<name>_unverified and unknown
+    names raise UNSUPPORTED/dtype.unknown."""
+    status: str = dtype_status(dtype)
+    if status == DTYPE_RESERVED:
+        raise TensorError("UNSUPPORTED", "dtype." + dtype + "_unverified", "dtype is reserved in contract v1")
+    if status == DTYPE_UNKNOWN:
+        raise TensorError("UNSUPPORTED", "dtype.unknown", "dtype is not in the v1 registry")
+    return dtype_bytes(dtype)

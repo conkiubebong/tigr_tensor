@@ -1,0 +1,39 @@
+# Leak gate driver (tensor-backend.md section 4.6): N rounds of arena create/compute/close.
+# Build with --mem-stats and compare the live block count for different N; it must not grow with N.
+#   daomai build tests/leak_driver.tg --path . --mem-stats -o leak.exe ; leak.exe 10 ; leak.exe 1000
+import sys
+from tensor import live_buffer_count, live_tensor_count, Arena, TensorDesc, add, dot, from_list_f, slice_view, transpose_view, clone, copy_tensor
+
+
+def round_trip(i: int) -> float:
+    job: Arena = Arena("job.leak")
+    a: TensorDesc = job.tensor("f32", [8, 8])
+    b: TensorDesc = job.tensor("f32", [8, 8], "request_scoped")
+    vals: list[float] = []
+    for k in range(64):
+        vals.append(float((k * 7 + i) % 13) * 0.5)
+    from_list_f(a, vals)
+    from_list_f(b, vals)
+    add(a, b, b)
+    t: TensorDesc = job.view(a, [8, 8], [1, 8], 0)
+    s: TensorDesc = slice_view(b, 1, 0, 8, 2)
+    c: TensorDesc = clone(s, "job.leak")
+    total: float = dot(t, a) + dot(s, c)
+    s.close()
+    c.close()
+    job.close()
+    return total
+
+
+def main() -> None:
+    n: int = 10
+    argv: list[str] = sys.argv
+    if len(argv) > 1:
+        n = int(argv[1])
+    acc: float = 0.0
+    for i in range(n):
+        acc = acc + round_trip(i)
+    print("rounds", n, "checksum", acc, "open_buffers", live_buffer_count(), "open_tensors", live_tensor_count())
+
+
+main()

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""TensorError: the contract v1 Error object (common.md section 4) as a Tigr exception."""
+
+
+def error_category(code: str) -> str:
+    """Return the ErrorCategory fixed by an ErrorCode (common.md section 4.1)."""
+    if code == "MALFORMED" or code == "INVALID_INPUT" or code == "OVERFLOW":
+        return "CLIENT"
+    if code == "UNSUPPORTED" or code == "CAPABILITY_UNVERIFIED" or code == "TRANSPORT":
+        return "PLATFORM"
+    if code == "NO_CAPACITY" or code == "THERMAL":
+        return "CAPACITY"
+    if code == "TIMEOUT" or code == "CANCELLED" or code == "LEASE_STALE":
+        return "LIFECYCLE"
+    if code == "RESOURCE_CLOSED" or code == "RESOURCE_BUSY":
+        return "LIFECYCLE"
+    if code == "DIGEST_FAILED" or code == "MODEL_ERROR":
+        return "INTEGRITY"
+    if code == "PERMISSION" or code == "POLICY":
+        return "POLICY"
+    return "INTERNAL"
+
+
+class TensorError(Exception):
+    """Every tensor and buffer rejection raises TensorError.
+
+    Fields match the contract Error object: code, category, detail,
+    retryable_hint and safe_message. Messages never contain addresses."""
+
+    def __init__(self, code: str, detail: str, safe_message: str):
+        super().__init__(code + "/" + detail + ": " + safe_message)
+        self.code = code
+        self.category = error_category(code)
+        self.detail = detail
+        self.retryable_hint = code == "NO_CAPACITY"
+        self.safe_message = safe_message

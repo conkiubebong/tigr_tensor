@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""BufferDesc (tensor-backend.md section 2): host memory with explicit close and no finalizer.
+
+Tigr class instances are move-only owned records, so one buffer cannot be
+referenced from several objects. Live buffer state therefore lives in a
+module registry indexed by slot. A BufferDesc is a descriptor snapshot that
+carries the contract fields plus its private slot; every operation checks the
+registry, so a stale snapshot can never touch freed memory."""
+
+import mem
+from ._errors import TensorError
+
+MAX_SAFE_INT: int = 9007199254740991
+DEFAULT_ALIGNMENT: int = 64
+# Placeholder cap until a backend (F02) supplies BackendDesc.max_allocation_bytes.
+DEFAULT_MAX_ALLOCATION_BYTES: int = 4294967296
+CPU_BACKEND_ID: str = "cpu-scalar-ref"
+
+ST_OPEN: int = 0
+ST_CLOSING: int = 1
+ST_CLOSED: int = 2
+
+_next_id: list[int] = [0]
+
+# Buffer registry (struct of arrays, one entry per slot; closed slots are reused).
+_b_id: list[str] = []
+_b_len: list[int] = []
+_b_align: list[int] = []
+_b_owner: list[str] = []
+_b_state: list[int] = []
+_b_sens: list[str] = []
+_b_raw: list[int] = []
+_b_base: list[int] = []
+_b_live: list[int] = []
+_b_free: list[int] = []
+
+# Open view_rw byte intervals (contract rule 5).
+_rw_bslot: list[int] = []
+_rw_tid: list[str] = []
+_rw_lo: list[int] = []
+_rw_hi: list[int] = []
+
+
+def state_name(state: int) -> str:
+    """Map a registry state to OPEN, CLOSING or CLOSED."""
+    if state == ST_OPEN:
+        return "OPEN"
+    if state == ST_CLOSING:
+        return "CLOSING"
+    return "CLOSED"
+
+
+def next_id(prefix: str) -> str:
+    """Return a process-unique Id such as buf.1 or tns.2. Ids are never reused."""
+    _next_id[0] = _next_id[0] + 1
+    return prefix + "." + str(_next_id[0])
+
+
+def check_id(value: str, field: str) -> None:
+    """Check the contract Id syntax: 1 to 128 bytes of [A-Za-z0-9._:-]."""
+    n: int = len(value)
+    if n < 1 or n > 128:
+        raise TensorError("MALFORMED", "id." + field, "id length must be 1..128")
+    for i in range(n):
+        c: int = ord(value[i])
+        ok: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        if not ok and c != 46 and c != 95 and c != 58 and c != 45:
+            raise TensorError("MALFORMED", "id." + field, "id has a character outside [A-Za-z0-9._:-]")
+
+
+def checked_mul(a: int, b: int, detail: str) -> int:
+    """Multiply two non-negative ints, raising OVERFLOW/<detail> past 2^53-1."""
+    if a != 0 and b > MAX_SAFE_INT // a:
+        raise TensorError("OVERFLOW", detail, "size arithmetic exceeds 2^53-1")
+    return a * b
+
+
+def checked_add(a: int, b: int, detail: str) -> int:
+    """Add two non-negative ints, raising OVERFLOW/<detail> past 2^53-1."""
+    if b > MAX_SAFE_INT - a:
+        raise TensorError("OVERFLOW", detail, "size arithmetic exceeds 2^53-1")
+    return a + b
+
+
+def zero_bytes(addr: int, n: int) -> None:
+    """Write n zero bytes at addr with 8-byte then 1-byte stores.
+
+    Used instead of mem.fill, which DaoMai 0.2.36 rejects on android-arm64
+    and android-armv7 ("unsupported call mem.fill")."""
+    words: int = n // 8
+    for i in range(words):
+        mem.write_u64(addr + i * 8, 0)
+    k: int = words * 8
+    while k < n:
+        mem.write_u8(addr + k, 0)
+        k += 1
+
+
+def _b_new(byte_len: int, owner_id: str, sensitivity: str, alignment: int, max_allocation_bytes: int) -> int:
+    check_id(owner_id, "owner_id")
+    if sensitivity != "public" and sensitivity != "request_scoped":
+        raise TensorError("MALFORMED", "buffer.sensitivity", "sensitivity must be public or request_scoped")
+    if alignment < 8 or (alignment & (alignment - 1)) != 0:
+        raise TensorError("INVALID_INPUT", "buffer.alignment", "alignment must be a power of two >= 8")
+    if byte_len < 1:
+        raise TensorError("INVALID_INPUT", "buffer.byte_len", "byte_len must be >= 1")
+    if byte_len > max_allocation_bytes:
+        raise TensorError("OVERFLOW", "buffer.byte_len", "byte_len exceeds max_allocation_bytes")
+    total: int = checked_add(byte_len, alignment - 1, "buffer.byte_len")
+    raw: int = mem.alloc(total)
+    if raw == 0:
+        raise TensorError("NO_CAPACITY", "mem.alloc", "host allocation failed")
+    base: int = raw + (alignment - raw % alignment) % alignment
+    bid: str = next_id("buf")
+    if len(_b_free) > 0:
+        slot: int = _b_free.pop()
+        _b_id[slot] = bid
+        _b_len[slot] = byte_len
+        _b_align[slot] = alignment
+        _b_owner[slot] = owner_id
+        _b_state[slot] = ST_OPEN
+        _b_sens[slot] = sensitivity
+        _b_raw[slot] = raw
+        _b_base[slot] = base
+        _b_live[slot] = 0
+        return slot
+    _b_id.append(bid)
+    _b_len.append(byte_len)
+    _b_align.append(alignment)
+    _b_owner.append(owner_id)
+    _b_state.append(ST_OPEN)
+    _b_sens.append(sensitivity)
+    _b_raw.append(raw)
+    _b_base.append(base)
+    _b_live.append(0)
+    return len(_b_id) - 1
+
+
+def _b_valid(slot: int, buffer_id: str) -> bool:
+    return slot >= 0 and slot < len(_b_id) and _b_id[slot] == buffer_id
+
+
+def _b_state_of(slot: int, buffer_id: str) -> int:
+    if not _b_valid(slot, buffer_id):
+        return ST_CLOSED
+    return _b_state[slot]
+
+
+def _b_check(slot: int, buffer_id: str) -> None:
+    if _b_state_of(slot, buffer_id) != ST_OPEN:
+        raise TensorError("RESOURCE_CLOSED", "buffer.closed", "buffer is closed")
+
+
+def _b_close(slot: int, buffer_id: str) -> None:
+    if _b_state_of(slot, buffer_id) == ST_CLOSED:
+        return
+    if _b_live[slot] > 0:
+        raise TensorError("RESOURCE_BUSY", "buffer.live_views", "buffer has open tensors")
+    _b_state[slot] = ST_CLOSING
+    if _b_sens[slot] == "request_scoped":
+        zero_bytes(_b_base[slot], _b_len[slot])
+    mem.free(_b_raw[slot])
+    _b_raw[slot] = 0
+    _b_base[slot] = 0
+    _b_state[slot] = ST_CLOSED
+    # The slot is reused with a new buffer_id, so old descriptors stay CLOSED.
+    _b_id[slot] = ""
+    _b_free.append(slot)
+
+
+def _b_rw_conflict(slot: int, lo: int, hi: int) -> bool:
+    # Contract rule 5: v1 rejects a view_rw whose byte interval [lo, hi)
+    # overlaps another open view_rw on the same buffer.
+    for i in range(len(_rw_tid)):
+        if _rw_bslot[i] == slot and lo < _rw_hi[i] and _rw_lo[i] < hi:
+            return True
+    return False
+
+
+def _b_claim_rw(slot: int, tensor_id: str, lo: int, hi: int) -> None:
+    if _b_rw_conflict(slot, lo, hi):
+        raise TensorError("RESOURCE_BUSY", "buffer.rw_overlap", "overlapping view_rw already open")
+    _rw_bslot.append(slot)
+    _rw_tid.append(tensor_id)
+    _rw_lo.append(lo)
+    _rw_hi.append(hi)
+
+
+def _b_release_rw(tensor_id: str) -> None:
+    i: int = 0
+    while i < len(_rw_tid):
+        if _rw_tid[i] == tensor_id:
+            last: int = len(_rw_tid) - 1
+            _rw_bslot[i] = _rw_bslot[last]
+            _rw_tid[i] = _rw_tid[last]
+            _rw_lo[i] = _rw_lo[last]
+            _rw_hi[i] = _rw_hi[last]
+            _rw_bslot.pop()
+            _rw_tid.pop()
+            _rw_lo.pop()
+            _rw_hi.pop()
+        else:
+            i += 1
+
+
+def _b_transfer(slot: int, buffer_id: str, from_owner: str, to_owner: str) -> None:
+    _b_check(slot, buffer_id)
+    check_id(to_owner, "owner_id")
+    if from_owner != _b_owner[slot]:
+        raise TensorError("PERMISSION", "buffer.not_owner", "caller is not the buffer owner")
+    _b_owner[slot] = to_owner
+
+
+def _b_live_of(slot: int, buffer_id: str) -> int:
+    if not _b_valid(slot, buffer_id):
+        return 0
+    return _b_live[slot]
+
+
+def _b_owner_of(slot: int, buffer_id: str) -> str:
+    if not _b_valid(slot, buffer_id):
+        return ""
+    return _b_owner[slot]
+
+
+class BufferDesc:
+    """Descriptor of a host buffer. Public fields are the contract BufferDesc fields.
+
+    state and owner_id are refreshed from the registry by every method call;
+    the registry is authoritative. The mem address is never a field. Release
+    is explicit through close(); there is no finalizer."""
+
+    schema: str
+    buffer_id: str
+    byte_len: int
+    alignment: int
+    location: str
+    backend_id: str
+    owner_id: str
+    state: str
+    sensitivity: str
+    _slot: int
+
+    def __init__(self, slot: int) -> None:
+        self.schema = "tann.buffer.desc/1"
+        self.buffer_id = _b_id[slot]
+        self.byte_len = _b_len[slot]
+        self.alignment = _b_align[slot]
+        self.location = "host"
+        self.backend_id = CPU_BACKEND_ID
+        self.owner_id = _b_owner[slot]
+        self.state = state_name(_b_state[slot])
+        self.sensitivity = _b_sens[slot]
+        self._slot = slot
+
+    def refresh(self) -> None:
+        """Reload state and owner_id from the registry."""
+        self.state = state_name(_b_state_of(self._slot, self.buffer_id))
+        owner: str = _b_owner_of(self._slot, self.buffer_id)
+        if owner != "":
+            self.owner_id = owner
+
+    def is_open(self) -> bool:
+        """Return True while the buffer is OPEN."""
+        self.refresh()
+        return self.state == "OPEN"
+
+    def live_tensors(self) -> int:
+        """Return the number of open tensors that read or write this buffer."""
+        if not _b_valid(self._slot, self.buffer_id):
+            return 0
+        return _b_live[self._slot]
+
+    def transfer_ownership(self, from_owner: str, to_owner: str) -> None:
+        """Move ownership to another owner id. Only the current owner may transfer."""
+        _b_transfer(self._slot, self.buffer_id, from_owner, to_owner)
+        self.refresh()
+
+    def close(self) -> None:
+        """Release the memory. Idempotent; RESOURCE_BUSY while tensors use the buffer.
+
+        request_scoped buffers are zeroed (zero_bytes) before release."""
+        _b_close(self._slot, self.buffer_id)
+        self.refresh()
+
+    def close_as(self, owner_id: str) -> None:
+        """close() after checking that the caller is the current owner."""
+        if _b_state_of(self._slot, self.buffer_id) != ST_CLOSED and owner_id != _b_owner[self._slot]:
+            raise TensorError("PERMISSION", "buffer.not_owner", "caller is not the buffer owner")
+        self.close()
+
+    def base_alignment_ok(self) -> bool:
+        """Return True when the private base address meets the declared alignment (test hook)."""
+        _b_check(self._slot, self.buffer_id)
+        return _b_base[self._slot] % self.alignment == 0
+
+
+def buffer_alloc(byte_len: int, owner_id: str, sensitivity: str = "public", alignment: int = 64,
+                 max_allocation_bytes: int = 4294967296) -> BufferDesc:
+    """Allocate an OPEN host buffer (v1 default alignment 64 bytes)."""
+    return BufferDesc(_b_new(byte_len, owner_id, sensitivity, alignment, max_allocation_bytes))
+
+
+def live_buffer_count() -> int:
+    """Return the number of buffers currently OPEN in this process (leak-gate hook)."""
+    n: int = 0
+    for s in _b_state:
+        if s == ST_OPEN:
+            n += 1
+    return n

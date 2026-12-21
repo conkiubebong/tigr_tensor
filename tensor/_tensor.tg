@@ -1,0 +1,504 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""TensorDesc (tensor-backend.md section 3): checked shapes, strides, spans, views and scalar access.
+
+As for buffers, live tensor state (open/closed, parent, view count) lives in
+a registry indexed by slot, and a TensorDesc is a snapshot of the contract
+fields plus its slot. The descriptor fields are immutable after creation."""
+
+import mem
+from ._errors import TensorError
+from ._dtype import check_dtype, dtype_is_float
+from ._buffer import BufferDesc, checked_add, checked_mul, next_id, check_id
+from ._buffer import ST_OPEN, ST_CLOSING, ST_CLOSED, state_name, zero_bytes
+from ._buffer import _b_new, _b_check, _b_close, _b_claim_rw, _b_rw_conflict, _b_release_rw, _b_id, _b_len, _b_base, _b_live
+
+MAX_RANK: int = 8
+MAX_DIM: int = 2147483647
+
+# Tensor registry (struct of arrays; shape and strides use MAX_RANK ints per slot).
+_t_id: list[str] = []
+_t_dtype: list[str] = []
+_t_rank: list[int] = []
+_t_shape: list[int] = []
+_t_strides: list[int] = []
+_t_layout: list[str] = []
+_t_off: list[int] = []
+_t_bslot: list[int] = []
+_t_bid: list[str] = []
+_t_access: list[str] = []
+_t_parent: list[int] = []
+_t_parent_id: list[str] = []
+_t_state: list[int] = []
+_t_owns: list[bool] = []
+_t_views: list[int] = []
+_t_free: list[int] = []
+
+
+def _copy_ints(values: list[int]) -> list[int]:
+    out: list[int] = []
+    for v in values:
+        out.append(v)
+    return out
+
+
+def row_major_strides(shape: list[int]) -> list[int]:
+    """Return canonical C-order strides in elements for a valid shape."""
+    rank: int = len(shape)
+    out: list[int] = []
+    # append, not resize: list.resize leaks under DaoMai 0.2.36 (see F01 report).
+    for i in range(rank):
+        out.append(0)
+    step: int = 1
+    axis: int = rank - 1
+    while axis >= 0:
+        out[axis] = step
+        step = checked_mul(step, shape[axis], "tensor.elements")
+        axis -= 1
+    return out
+
+
+def _is_row_major(shape: list[int], strides: list[int]) -> bool:
+    # Allocation-free: no temporary strides list per validation.
+    step: int = 1
+    axis: int = len(shape) - 1
+    while axis >= 0:
+        if strides[axis] != step:
+            return False
+        step = checked_mul(step, shape[axis], "tensor.elements")
+        axis -= 1
+    return True
+
+
+def tensor_span_bytes(dtype: str, shape: list[int], strides: list[int]) -> int:
+    """Return (1 + sum((shape[i]-1)*strides[i])) * elem_bytes, overflow-checked."""
+    elem: int = check_dtype(dtype)
+    last: int = 0
+    for i in range(len(shape)):
+        last = checked_add(last, checked_mul(shape[i] - 1, strides[i], "tensor.span"), "tensor.span")
+    return checked_mul(checked_add(last, 1, "tensor.span"), elem, "tensor.span")
+
+
+def validate_tensor_desc(dtype: str, shape: list[int], strides: list[int], layout: str,
+                         byte_offset: int, buffer_byte_len: int) -> int:
+    """Apply TensorDesc validation rules 1-4 in contract order and return the element count.
+
+    The first failure wins. Rule 5 (view_rw overlap) needs live state and is
+    checked when a view is created."""
+    rank: int = len(shape)
+    if rank != len(strides) or rank > MAX_RANK:
+        raise TensorError("INVALID_INPUT", "shape.rank", "rank must equal len(strides) and be <= 8")
+    for d in shape:
+        if d < 1 or d > MAX_DIM:
+            raise TensorError("INVALID_INPUT", "shape.dim", "each dim must be in 1..2^31-1")
+    for s in strides:
+        if s < 0:
+            raise TensorError("INVALID_INPUT", "layout.negative_stride", "negative strides are not allowed in v1")
+    elem: int = check_dtype(dtype)
+    if layout != "row_major" and layout != "strided":
+        raise TensorError("MALFORMED", "layout.unknown", "layout must be row_major or strided")
+    elements: int = 1
+    for d in shape:
+        elements = checked_mul(elements, d, "tensor.elements")
+    if layout == "row_major":
+        canonical: bool = _is_row_major(shape, strides)
+        if not canonical:
+            raise TensorError("INVALID_INPUT", "layout.strides", "row_major strides must be canonical C order")
+    if byte_offset < 0 or byte_offset % elem != 0:
+        raise TensorError("INVALID_INPUT", "tensor.byte_offset", "byte_offset must be >= 0 and a multiple of the element size")
+    span: int = tensor_span_bytes(dtype, shape, strides)
+    if checked_add(byte_offset, span, "tensor.span") > buffer_byte_len:
+        raise TensorError("INVALID_INPUT", "tensor.out_of_bounds", "tensor span exceeds the buffer")
+    return elements
+
+
+def _t_register(bslot: int, dtype: str, shape: list[int], strides: list[int], byte_offset: int,
+                layout: str, access: str, parent: int, parent_id: str, owns: bool) -> int:
+    tid: str = next_id("tns")
+    slot: int = -1
+    if len(_t_free) > 0:
+        slot = _t_free.pop()
+        _t_id[slot] = tid
+        _t_dtype[slot] = dtype
+        _t_rank[slot] = len(shape)
+        _t_layout[slot] = layout
+        _t_off[slot] = byte_offset
+        _t_bslot[slot] = bslot
+        _t_bid[slot] = _b_id[bslot]
+        _t_access[slot] = access
+        _t_parent[slot] = parent
+        _t_parent_id[slot] = parent_id
+        _t_state[slot] = ST_OPEN
+        _t_owns[slot] = owns
+        _t_views[slot] = 0
+    else:
+        slot = len(_t_id)
+        _t_id.append(tid)
+        _t_dtype.append(dtype)
+        _t_rank.append(len(shape))
+        _t_layout.append(layout)
+        _t_off.append(byte_offset)
+        _t_bslot.append(bslot)
+        _t_bid.append(_b_id[bslot])
+        _t_access.append(access)
+        _t_parent.append(parent)
+        _t_parent_id.append(parent_id)
+        _t_state.append(ST_OPEN)
+        _t_owns.append(owns)
+        _t_views.append(0)
+        for i in range(MAX_RANK):
+            _t_shape.append(0)
+            _t_strides.append(0)
+    for i in range(MAX_RANK):
+        if i < len(shape):
+            _t_shape[slot * MAX_RANK + i] = shape[i]
+            _t_strides[slot * MAX_RANK + i] = strides[i]
+        else:
+            _t_shape[slot * MAX_RANK + i] = 0
+            _t_strides[slot * MAX_RANK + i] = 0
+    _b_live[bslot] = _b_live[bslot] + 1
+    if parent >= 0:
+        _t_views[parent] = _t_views[parent] + 1
+    return slot
+
+
+def _t_valid(slot: int, tensor_id: str) -> bool:
+    return slot >= 0 and slot < len(_t_id) and _t_id[slot] == tensor_id
+
+
+def _t_state_of(slot: int, tensor_id: str) -> int:
+    if not _t_valid(slot, tensor_id):
+        return ST_CLOSED
+    return _t_state[slot]
+
+
+def _t_check(slot: int, tensor_id: str) -> None:
+    if _t_state_of(slot, tensor_id) != ST_OPEN:
+        raise TensorError("RESOURCE_CLOSED", "tensor.closed", "tensor is closed")
+
+
+def _t_close(slot: int, tensor_id: str) -> None:
+    if _t_state_of(slot, tensor_id) == ST_CLOSED:
+        return
+    if _t_views[slot] > 0:
+        raise TensorError("RESOURCE_BUSY", "tensor.live_views", "tensor has open views")
+    _t_state[slot] = ST_CLOSING
+    parent: int = _t_parent[slot]
+    if parent >= 0:
+        _t_views[parent] = _t_views[parent] - 1
+    if _t_access[slot] == "view_rw":
+        _b_release_rw(tensor_id)
+    bslot: int = _t_bslot[slot]
+    _b_live[bslot] = _b_live[bslot] - 1
+    if _t_owns[slot]:
+        _b_close(bslot, _t_bid[slot])
+    _t_state[slot] = ST_CLOSED
+    _t_id[slot] = ""
+    _t_free.append(slot)
+
+
+class TensorDesc:
+    """Descriptor of a typed tensor. Public fields are the contract TensorDesc fields.
+
+    parent_tensor_id is "" (absent) for access="owner". An owner made by
+    tensor_empty owns its buffer and closes it; views borrow and never free.
+    Release is explicit through close(); there is no finalizer."""
+
+    schema: str
+    tensor_id: str
+    dtype: str
+    shape: list[int]
+    strides: list[int]
+    layout: str
+    byte_offset: int
+    buffer_id: str
+    access: str
+    parent_tensor_id: str
+    _slot: int
+    _bslot: int
+    _elem: int
+    _elements: int
+    _span: int
+
+    def __init__(self, slot: int) -> None:
+        rank: int = _t_rank[slot]
+        self.schema = "tann.tensor.desc/1"
+        self.tensor_id = _t_id[slot]
+        self.dtype = _t_dtype[slot]
+        self.shape = []
+        self.strides = []
+        elements: int = 1
+        for i in range(rank):
+            self.shape.append(_t_shape[slot * MAX_RANK + i])
+            self.strides.append(_t_strides[slot * MAX_RANK + i])
+            elements = elements * _t_shape[slot * MAX_RANK + i]
+        self.layout = _t_layout[slot]
+        self.byte_offset = _t_off[slot]
+        self.buffer_id = _t_bid[slot]
+        self.access = _t_access[slot]
+        self.parent_tensor_id = _t_parent_id[slot]
+        self._slot = slot
+        self._bslot = _t_bslot[slot]
+        self._elem = check_dtype(_t_dtype[slot])
+        self._elements = elements
+        self._span = tensor_span_bytes(self.dtype, self.shape, self.strides)
+
+    def state(self) -> str:
+        """Return OPEN, CLOSING or CLOSED from the registry."""
+        return state_name(_t_state_of(self._slot, self.tensor_id))
+
+    def rank(self) -> int:
+        """Return len(shape)."""
+        return len(self.shape)
+
+    def elements(self) -> int:
+        """Return the product of the dims (1 for a rank-0 tensor)."""
+        return self._elements
+
+    def span_bytes(self) -> int:
+        """Return the checked byte span the tensor addresses inside its buffer."""
+        return self._span
+
+    def live_views(self) -> int:
+        """Return the number of open views whose parent is this tensor."""
+        if not _t_valid(self._slot, self.tensor_id):
+            return 0
+        return _t_views[self._slot]
+
+    def writable(self) -> bool:
+        """Return True for owner and view_rw tensors."""
+        return self.access != "view_ro"
+
+    def check_open(self) -> None:
+        """Raise RESOURCE_CLOSED/tensor.closed unless the tensor is OPEN."""
+        _t_check(self._slot, self.tensor_id)
+        _b_check(self._bslot, self.buffer_id)
+
+    def check_write(self) -> None:
+        """check_open(), then reject view_ro tensors with INVALID_INPUT/tensor.read_only."""
+        self.check_open()
+        if self.access == "view_ro":
+            raise TensorError("INVALID_INPUT", "tensor.read_only", "tensor is a read-only view")
+
+    def buffer(self) -> BufferDesc:
+        """Return a fresh BufferDesc snapshot of the buffer this tensor uses."""
+        self.check_open()
+        return BufferDesc(self._bslot)
+
+    def base(self) -> int:
+        """Return the private address of element 0 (kernel use only; never leaves the process)."""
+        self.check_open()
+        return _b_base[self._bslot] + self.byte_offset
+
+    def close(self) -> None:
+        """Release the tensor. Idempotent; RESOURCE_BUSY while views of it are open."""
+        _t_close(self._slot, self.tensor_id)
+
+    def offset_of(self, index: list[int]) -> int:
+        """Return the byte offset of an element from element 0, checking rank and range."""
+        if len(index) != len(self.shape):
+            raise TensorError("INVALID_INPUT", "index.rank", "index rank does not match tensor rank")
+        elems: int = 0
+        for i in range(len(index)):
+            v: int = index[i]
+            if v < 0 or v >= self.shape[i]:
+                raise TensorError("INVALID_INPUT", "index.range", "index out of range")
+            elems += v * self.strides[i]
+        return elems * self._elem
+
+
+def _read_float(addr: int, dtype: str) -> float:
+    if dtype == "f32":
+        return mem.read_f32(addr)
+    return mem.read_f64(addr)
+
+
+def _write_float(addr: int, dtype: str, value: float) -> None:
+    if dtype == "f32":
+        mem.write_f32(addr, value)
+    else:
+        mem.write_f64(addr, value)
+
+
+def _read_int(addr: int, dtype: str) -> int:
+    if dtype == "i32":
+        return mem.read_i32(addr)
+    if dtype == "i64":
+        return mem.read_i64(addr)
+    return mem.read_u8(addr)
+
+
+def _write_int(addr: int, dtype: str, value: int) -> None:
+    if dtype == "i32":
+        if value < -2147483648 or value > 2147483647:
+            raise TensorError("OVERFLOW", "value.i32", "value outside the i32 range")
+        mem.write_i32(addr, value)
+    elif dtype == "i64":
+        mem.write_i64(addr, value)
+    else:
+        if value < 0 or value > 255:
+            raise TensorError("OVERFLOW", "value.u8", "value outside the u8 range")
+        mem.write_u8(addr, value)
+
+
+def _require_float(dtype: str) -> None:
+    if not dtype_is_float(dtype):
+        raise TensorError("UNSUPPORTED", "op.dtype", "operation needs an f32 or f64 tensor")
+
+
+def _require_int(dtype: str) -> None:
+    if dtype_is_float(dtype):
+        raise TensorError("UNSUPPORTED", "op.dtype", "operation needs an i32, i64 or u8 tensor")
+
+
+def get_f(t: TensorDesc, index: list[int]) -> float:
+    """Read one f32/f64 element. f32 widens exactly to the Tigr float (f64)."""
+    _require_float(t.dtype)
+    return _read_float(t.base() + t.offset_of(index), t.dtype)
+
+
+def set_f(t: TensorDesc, index: list[int], value: float) -> None:
+    """Write one f32/f64 element. f32 rounds to binary32."""
+    t.check_write()
+    _require_float(t.dtype)
+    _write_float(t.base() + t.offset_of(index), t.dtype, value)
+
+
+def get_i(t: TensorDesc, index: list[int]) -> int:
+    """Read one i32/i64/u8 element."""
+    _require_int(t.dtype)
+    return _read_int(t.base() + t.offset_of(index), t.dtype)
+
+
+def set_i(t: TensorDesc, index: list[int], value: int) -> None:
+    """Write one i32/i64/u8 element; out-of-range values raise OVERFLOW."""
+    t.check_write()
+    _require_int(t.dtype)
+    _write_int(t.base() + t.offset_of(index), t.dtype, value)
+
+
+def tensor_on_buffer(buffer: BufferDesc, dtype: str, shape: list[int], strides: list[int],
+                     byte_offset: int = 0, layout: str = "row_major") -> TensorDesc:
+    """Create an access="owner" tensor over an existing buffer. The buffer stays with its owner."""
+    _b_check(buffer._slot, buffer.buffer_id)
+    validate_tensor_desc(dtype, shape, strides, layout, byte_offset, _b_len[buffer._slot])
+    return TensorDesc(_t_register(buffer._slot, dtype, shape, strides, byte_offset, layout, "owner", -1, "", False))
+
+
+def tensor_empty(dtype: str, shape: list[int], owner_id: str, sensitivity: str = "public") -> TensorDesc:
+    """Allocate a zero-filled row-major owner tensor and the buffer it owns."""
+    elem: int = check_dtype(dtype)
+    strides: list[int] = []
+    if len(shape) <= MAX_RANK:
+        for d in shape:
+            if d < 1 or d > MAX_DIM:
+                raise TensorError("INVALID_INPUT", "shape.dim", "each dim must be in 1..2^31-1")
+        for i in range(len(shape)):
+            strides.append(0)
+        step: int = 1
+        axis: int = len(shape) - 1
+        while axis >= 0:
+            strides[axis] = step
+            step = checked_mul(step, shape[axis], "tensor.elements")
+            axis -= 1
+    count: int = validate_tensor_desc(dtype, shape, strides, "row_major", 0, 9007199254740991)
+    nbytes: int = checked_mul(count, elem, "tensor.byte_len")
+    bslot: int = _b_new(nbytes, owner_id, sensitivity, 64, 4294967296)
+    zero_bytes(_b_base[bslot], nbytes)
+    return TensorDesc(_t_register(bslot, dtype, shape, strides, 0, "row_major", "owner", -1, "", True))
+
+
+def view(parent: TensorDesc, shape: list[int], strides: list[int], byte_offset: int,
+         writable: bool = False) -> TensorDesc:
+    """Create a view_ro or view_rw tensor over the parent's buffer.
+
+    The view must stay inside the parent's byte range. Layout is derived:
+    row_major for canonical strides, otherwise strided. A view_rw whose byte
+    range overlaps another open view_rw on the same buffer raises
+    RESOURCE_BUSY/buffer.rw_overlap (v1 rule 5, conservative interval test)."""
+    parent.check_open()
+    if writable and not parent.writable():
+        raise TensorError("INVALID_INPUT", "tensor.read_only", "cannot make a writable view of a read-only tensor")
+    layout: str = "strided"
+    if len(shape) == len(strides) and len(shape) <= MAX_RANK:
+        ok: bool = True
+        for d in shape:
+            if d < 1 or d > MAX_DIM:
+                ok = False
+        if ok:
+            canonical: bool = _is_row_major(shape, strides)
+            if canonical:
+                layout = "row_major"
+    validate_tensor_desc(parent.dtype, shape, strides, layout, byte_offset, _b_len[parent._bslot])
+    span: int = tensor_span_bytes(parent.dtype, shape, strides)
+    if byte_offset < parent.byte_offset or byte_offset + span > parent.byte_offset + parent._span:
+        raise TensorError("INVALID_INPUT", "tensor.out_of_bounds", "view exceeds its parent's byte range")
+    access: str = "view_ro"
+    if writable:
+        access = "view_rw"
+        if _b_rw_conflict(parent._bslot, byte_offset, byte_offset + span):
+            raise TensorError("RESOURCE_BUSY", "buffer.rw_overlap", "overlapping view_rw already open")
+    slot: int = _t_register(parent._bslot, parent.dtype, shape, strides, byte_offset, layout, access,
+                            parent._slot, parent.tensor_id, False)
+    if writable:
+        _b_claim_rw(parent._bslot, _t_id[slot], byte_offset, byte_offset + span)
+    return TensorDesc(slot)
+
+
+def slice_view(parent: TensorDesc, axis: int, start: int, stop: int, step: int = 1,
+               writable: bool = False) -> TensorDesc:
+    """View elements start, start+step, ... < stop along one axis (step >= 1)."""
+    parent.check_open()
+    rank: int = len(parent.shape)
+    if axis < 0 or axis >= rank:
+        raise TensorError("INVALID_INPUT", "index.axis", "axis out of range")
+    if step < 1:
+        raise TensorError("INVALID_INPUT", "layout.negative_stride", "slice step must be >= 1")
+    if start < 0 or stop > parent.shape[axis] or start >= stop:
+        raise TensorError("INVALID_INPUT", "index.range", "slice bounds must satisfy 0 <= start < stop <= dim")
+    shape: list[int] = _copy_ints(parent.shape)
+    strides: list[int] = _copy_ints(parent.strides)
+    shape[axis] = (stop - start + step - 1) // step
+    strides[axis] = checked_mul(parent.strides[axis], step, "tensor.span")
+    offset: int = parent.byte_offset + start * parent.strides[axis] * parent._elem
+    return view(parent, shape, strides, offset, writable)
+
+
+def transpose_view(parent: TensorDesc, axes: list[int], writable: bool = False) -> TensorDesc:
+    """View with permuted axes; axes must be a permutation of 0..rank-1."""
+    parent.check_open()
+    rank: int = len(parent.shape)
+    if len(axes) != rank:
+        raise TensorError("INVALID_INPUT", "shape.rank", "axes length must equal rank")
+    seen: list[bool] = []
+    for i in range(rank):
+        seen.append(False)
+    shape: list[int] = []
+    strides: list[int] = []
+    for a in axes:
+        if a < 0 or a >= rank or seen[a]:
+            raise TensorError("INVALID_INPUT", "index.axis", "axes must be a permutation")
+        seen[a] = True
+        shape.append(parent.shape[a])
+        strides.append(parent.strides[a])
+    return view(parent, shape, strides, parent.byte_offset, writable)
+
+
+def tensor_slot_views(slot: int, tensor_id: str) -> int:
+    """Return the open view count of a tensor by registry slot and id (0 if closed)."""
+    if not _t_valid(slot, tensor_id):
+        return 0
+    return _t_views[slot]
+
+
+def close_tensor_slot(slot: int, tensor_id: str) -> None:
+    """Close a tensor by registry slot and id (arena use). Idempotent."""
+    _t_close(slot, tensor_id)
+
+
+def live_tensor_count() -> int:
+    """Return the number of tensors currently OPEN in this process (leak-gate hook)."""
+    n: int = 0
+    for s in _t_state:
+        if s == ST_OPEN:
+            n += 1
+    return n
