@@ -4,11 +4,32 @@
   "summary": "Contract-v1 typed tensors over mem buffers with checked shapes and strides, views, arenas and deterministic scalar f32/f64 kernels.",
   "domain": "math-data",
   "use_when": "Hold model tensors in raw host buffers with explicit lifetimes; for numpy-style list-backed float64 math use tigr_darray.",
-  "keywords": ["tensor", "buffer", "dtype", "strides", "view", "arena", "f32", "f64"],
-  "latest": "",
-  "versions": {},
+  "keywords": [
+    "tensor",
+    "buffer",
+    "dtype",
+    "strides",
+    "view",
+    "arena",
+    "f32",
+    "f64"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_tensor/releases/download/v0.1.0/tigr_tensor-v0.1.0.zip",
+      "sha256": "98ec0d7e70a3a3c0753ad3e2e7ab3823173129fadf2229b7f2a614327eaa9da7",
+      "date": "2026-12-21",
+      "dependencies": {},
+      "toolchain": "DaoMai 0.2.36",
+      "baseline_commit": "01f3e3e64c05183d729beeefa89dfefe73f54f2a"
+    }
+  },
   "imports": [
     "tensor"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
