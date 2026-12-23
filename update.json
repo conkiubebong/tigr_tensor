@@ -14,7 +14,7 @@
     "f32",
     "f64"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.1.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_tensor/releases/download/v0.1.0/tigr_tensor-v0.1.0.zip",
@@ -23,6 +23,14 @@
       "dependencies": {},
       "toolchain": "DaoMai 0.2.36",
       "baseline_commit": "01f3e3e64c05183d729beeefa89dfefe73f54f2a"
+    },
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigr_tensor/releases/download/v0.1.1/tigr_tensor-v0.1.1.zip",
+      "sha256": "98ec0d7e70a3a3c0753ad3e2e7ab3823173129fadf2229b7f2a614327eaa9da7",
+      "date": "2026-12-24",
+      "dependencies": {},
+      "toolchain": "DaoMai 0.2.38",
+      "baseline_commit": "87f809829559bb3c8ebcff14f0c0e5880a6bd073"
     }
   },
   "imports": [
